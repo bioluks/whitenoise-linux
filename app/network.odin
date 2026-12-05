@@ -167,7 +167,7 @@ socks5_route_tick :: proc(ui: ^Ui_State) {
 socks5_route_label :: proc(ui: ^Ui_State) -> string {
 	if ui.socks5_route == nil {return tr("Network status unavailable")}
 	switch ui.socks5_route.? {
-	case .Direct: return tr("Network: Off")
+	case .Direct: return tr("Proxy: Off")
 	case .Pending: return tr("Waiting for proxy")
 	case .Proxied: return tr("Connected through proxy")
 	case .Degraded: return tr("Proxy unavailable · direct fallback")

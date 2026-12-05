@@ -763,7 +763,7 @@ gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
 				} else if creating && ui.vault_setup == .Welcome {
 					login_big_button("GateIntroGo", tr("Continue"), true)
 					micro_button("GateAbout", tr("About this password"), TEXT_DIM)
-					micro_button("GateNetwork", tr("Network Settings"), TEXT_DIM)
+					micro_button("GateNetwork", tr("Proxy Settings"), TEXT_DIM)
 				} else {
 					confirming := creating && ui.vault_setup == .Confirm
 					nendo.text(

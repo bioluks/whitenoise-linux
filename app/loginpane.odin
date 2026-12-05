@@ -510,7 +510,7 @@ login_pane :: proc(ui: ^Ui_State) {
 					),
 				)
 				if ui.backup_job == nil && !socks5_account_blocked(ui) {micro_button("LoginBackup", tr("Import a local settings backup"))}
-				micro_button("LoginProxy", tr("Network Settings"))
+				micro_button("LoginProxy", tr("Proxy Settings"))
 				if !socks5_account_blocked(ui) && ui.socks5_route != nil && ui.socks5_route.? != .Direct {
 					login_caption(socks5_route_label(ui))
 				}
