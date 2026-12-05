@@ -56,14 +56,14 @@ Windows and macOS builds do not run webxdc (`.xdc`) apps. Linux retains its WebK
 
 ## How each build updates itself
 
-- **Windows uses [Velopack](https://velopack.io).** The app checks this repository's GitHub releases at launch and every six hours, downloads a newer build in the background, and shows a "Restart now" strip in the status bar. An update left waiting applies on the next launch. The portable zip updates the same way, in place.
-- **AppImage builds use [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate).** It fetches signed delta updates. In Settings, About, choose "Check now" to check and download, or enable "Automatically download updates" to check at launch and every six hours. Automatic downloads are off until you enable them.
+- **Windows uses [Velopack](https://velopack.io).** After sign-in, the app checks this repository's GitHub releases and repeats the check every six hours. It downloads in the background and shows a "Restart now" strip when the update is ready. The portable zip updates the same way, in place.
+- **AppImage builds use [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate).** It fetches signed delta updates. In Settings, About, choose "Check now" to check and download, or enable "Automatically download updates" to check after sign-in and every six hours. Automatic downloads are off until you enable them.
 - **macOS builds use [Sparkle](https://sparkle-project.org).** It handles update checks, download progress, and installation. Sparkle asks for permission to check automatically and verifies the update archive's Ed25519 signature before extraction.
 - **Settings, About is the control panel.** On Windows it shows the update state and has a "Check now" button; on macOS it has "Check now" and an automatic-checking preference.
 - **Flatpak, Linux and OpenBSD tarballs, and development builds do not self-update.** Orchard can update Flatpak installs it manages.
 
 > [!WARNING]
-> AppImage and macOS update checks are disabled while a SOCKS5 proxy is configured, because their update frameworks cannot use the app's proxy settings safely. Download a release manually instead.
+> In-app update checks wait until sign-in. Windows, AppImage, and macOS updates are disabled while a SOCKS5 proxy is configured because their update frameworks cannot use the app's proxy settings safely. Download a release manually instead.
 
 Existing AppImage and macOS versions without an updater need one manual upgrade to an updater-capable release.
 

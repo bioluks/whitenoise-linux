@@ -373,7 +373,7 @@ start_remote_auth :: proc(
 	method: Login_Method,
 	input: string,
 ) {
-	if auth_job != nil {return}
+	if auth_job != nil || client == nil || socks5_account_blocked(ui) {return}
 	config: []u8
 	if method == .Bunker {
 		config, _ = json.marshal(struct {

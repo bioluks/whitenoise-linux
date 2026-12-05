@@ -155,7 +155,7 @@ handle_login :: proc(ui: ^Ui_State, client: ^marmot.Client) {
 		   nendo.pointer_over(
 			   nendo.id("SignerApproval", u32(i)),
 		   ) {nip46_auth_url(ui, item.state.auth_url); return}
-		if clicked(fmt.tprintf("SignerAllow%d", i)) {nip46_allow(item); return}
+		if !socks5_account_blocked(ui) && clicked(fmt.tprintf("SignerAllow%d", i)) {nip46_allow(item); return}
 	}
 	if ui.account_ref != "" && !ui.add_account_open {
 		return
@@ -164,6 +164,7 @@ handle_login :: proc(ui: ^Ui_State, client: ^marmot.Client) {
 	// creating or connecting an identity.
 	if clicked("LoginProxy") {
 		ui.socks5_login_open = true
+		if scroll := nendo.scroll(nendo.id("LoginCard")); scroll.found {scroll.position.y = 0}
 		return
 	}
 	if ui.socks5_login_open {
@@ -172,14 +173,11 @@ handle_login :: proc(ui: ^Ui_State, client: ^marmot.Client) {
 			ui.focus = .Compose
 			return
 		}
-		if clicked("TgSocks5") {settings_flip(ui, client, "TgSocks5")}
-		if clicked("TgSocks5Auth") {settings_flip(ui, client, "TgSocks5Auth")}
-		socks5_fields(ui)
-		if ui.socks5_enabled && ui.socks5_job == nil {
-			if ui.focus in SOCKS5_FIELDS {edit_text(ui, active_buf(ui))}
-		}
-		if clicked("SaveSocks5") ||
-		   (ui.focus in SOCKS5_FIELDS && rl.IsKeyPressed(.ENTER)) {save_socks5(ui)}
+		socks5_panel_input(ui, "LoginCard")
+		return
+	}
+	if socks5_account_blocked(ui) {
+		if clicked("LoginBack") || (ui.add_account_open && rl.IsKeyPressed(.ESCAPE)) {login_back(ui)}
 		return
 	}
 	if ui.picking_backup {return}

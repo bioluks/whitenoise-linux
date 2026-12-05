@@ -995,14 +995,21 @@ Ui_State :: struct {
 	socks5_input:                        [dynamic]u8, // proxy form draft; owns its bytes
 	socks5_username:                     [dynamic]u8,
 	socks5_password:                     [dynamic]u8,
-	socks5_enabled:                      bool,
+	socks5_mode:                         marmot.Network_Mode,
+	socks5_isolate:                      bool,
 	socks5_auth:                         bool,
 	socks5_initialized:                  bool,
-	socks5_saved:                        bool,
+	socks5_test_job:                     ^Socks5_Test,
+	socks5_test_result:                  Maybe(marmot.Network_Check),
+	socks5_check_draft:                  [4]u64,
+	socks5_route:                        Maybe(marmot.Network_Route),
+	socks5_route_polled:                 f64,
 	socks5_save_error:                   bool,
 	socks5_load_error:                   bool,
 	socks5_job:                          ^Socks5_Work,
 	socks5_login_open:                   bool,
+	socks5_welcome_open:                 bool,
+	socks5_restart_needed:              bool, // survives a vault relock, not a process restart
 	gm_input:                            [dynamic]u8, // settings GM-message box, mirrors prefs.gm_text
 	health:                              marmot.Relay_Health, // relay-pool counters (network.odin)
 	health_ok:                           bool, // a relay_health call has succeeded

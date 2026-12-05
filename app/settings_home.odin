@@ -780,7 +780,7 @@ settings_open_result :: proc(ui: ^Ui_State, client: ^marmot.Client, index: int) 
 		ui.focus = .Fetch
 		ui.settings_target_focus = "FetchBox"
 	case "NetworkProxyGroup":
-		ui.settings_target_focus = "TgSocks5"
+		ui.settings_target_focus = SOCKS5_MODE_IDS[socks5_mode(&ui.prefs)]
 	case "RowLaunch":
 		ui.settings_target_focus = "TgLaunch"
 	case "RowTray":

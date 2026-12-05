@@ -104,7 +104,9 @@ Prefs :: struct {
 	fetch_relays:          [dynamic]string,
 	event_client:          string,
 	git_client:            Git_Client, // where a git patch card opens; zero is Committish
-	socks5_proxy:          string, // numeric IP:port; empty disables; applied on next launch
+	socks5_mode:           string, // empty in legacy settings; infer from the endpoint
+	socks5_proxy:          string, // numeric IP:port; applied on next launch
+	socks5_isolate:        bool,
 	socks5_auth:           bool, // credentials live in the encrypted vault, never preferences
 	dev_mode:              bool, // shows the Debug / KP inspector sections
 	renderer:              rl.Render_Driver, // applied when the window opens; Gpu is the default
@@ -359,6 +361,13 @@ load_settings :: proc(ui: ^Ui_State, mode: Settings_Load = .Session) {
 		if ui.prefs.settings_category == .Home {
 			ui.prefs.settings_category = migrate_legacy_settings_category(data, ui.prefs.dev_mode)
 		}
+	} else {
+		// Privacy settings do not depend on whether the rest of the UI prefs
+		// came from a complete settings file.
+		ui.prefs.socks5_mode = settings.prefs.socks5_mode
+		ui.prefs.socks5_proxy = settings.prefs.socks5_proxy
+		ui.prefs.socks5_auth = settings.prefs.socks5_auth
+		ui.prefs.socks5_isolate = settings.prefs.socks5_isolate
 	}
 	if ui.prefs.composer.order[0] != .None && !composer_config_load(&ui.prefs.composer) {
 		ui.prefs.composer = {}
@@ -568,7 +577,7 @@ settings_discard_private :: proc(nicknames, drafts: map[string]string, blocked: 
 	delete(blocked)
 }
 
-save_settings :: proc(ui: ^Ui_State, background := false) {
+save_settings :: proc(ui: ^Ui_State, background := false, preserve_session := false) -> bool {
 	timing_start := time.tick_now()
 	defer local_timing_end(.settings_save, timing_start)
 	remember_workspace(ui)
@@ -579,33 +588,55 @@ save_settings :: proc(ui: ^Ui_State, background := false) {
 	for hex in ui.blocked {
 		append(&blocked, hex)
 	}
+	private_data: struct {
+		nicknames, drafts: map[string]string,
+		blocked: [dynamic]string,
+	}
+	defer {settings_discard_private(private_data.nicknames, private_data.drafts, private_data.blocked)}
+	if preserve_session {
+		// Welcome has not adopted session-local settings yet. Keep them on disk.
+		data, err := os.read_entire_file(settings_path(), context.temp_allocator)
+		defer mem.zero_slice(data)
+		if err == nil {
+			if json.unmarshal(data, &private_data) != nil {return false}
+		} else if err != .Not_Exist {return false}
+	}
 	data, err := json.marshal(
 		Settings {
 			theme = ui.theme,
 			theme_name = len(theme_packs) > 0 ? theme_packs[clamp(ui.theme, 0, len(theme_packs) - 1)].name : "",
 			accent = ui.accent,
-			nicknames = ui.nicknames,
-			drafts = ui.drafts,
-			blocked = blocked,
+			nicknames = preserve_session ? private_data.nicknames : ui.nicknames,
+			drafts = preserve_session ? private_data.drafts : ui.drafts,
+			blocked = preserve_session ? private_data.blocked : blocked,
 			prefs = ui.prefs,
 		},
 		allocator = context.allocator,
 	)
-	if err != nil {
-		return
-	}
+	if err != nil {return false}
 	if !background && ui.settings_job == nil {
 		defer {mem.zero_slice(data); delete(data)}
-		path := settings_path()
-		if path == "" {return}
-		os.make_directory(path[:len(path) - len("/settings.json")])
-		_ = os.write_entire_file(path, data)
-		return
+		return settings_write(data)
 	}
 	mem.zero_slice(ui.settings_pending)
 	delete(ui.settings_pending)
 	ui.settings_pending = data
 	settings_drain(ui)
+	return true
+}
+
+@(private = "file")
+settings_write :: proc(data: []u8) -> bool {
+	path := settings_path()
+	if path == "" {return false}
+	dir := path[:len(path) - len("/settings.json")]
+	os.make_directory(dir)
+	staging, err := os.make_directory_temp(dir, "settings-write-", context.temp_allocator)
+	if err != nil {return false}
+	defer os.remove(staging)
+	tmp := fmt.tprintf("%s/settings.json", staging)
+	defer os.remove(tmp)
+	return os.write_entire_file(tmp, data, perm = {.Read_User, .Write_User}) == nil && os.rename(tmp, path) == nil
 }
 
 @(private)
@@ -651,11 +682,8 @@ settings_drain :: proc(ui: ^Ui_State) {
 	job.worker = thread.create(proc(t: ^thread.Thread) {
 		context.allocator = reload_allocator()
 		job := (^Settings_Work)(t.data)
-		path := settings_path()
-		if path != "" {
-			os.make_directory(path[:len(path) - len("/settings.json")])
-			_ = os.write_entire_file(path, job.data)
-		}
+		defer free_all(context.temp_allocator)
+		settings_write(job.data)
 		frame_wake()
 	})
 	job.worker.data = job

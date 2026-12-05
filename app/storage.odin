@@ -282,7 +282,14 @@ backup_apply :: proc(ui: ^Ui_State, plain: []u8) {
 	}
 	backup_close(ui)
 
+	old_mode, old_endpoint := socks5_mode(&ui.prefs), ui.prefs.socks5_proxy
+	old_auth, old_isolate := ui.prefs.socks5_auth, ui.prefs.socks5_isolate
 	load_settings(ui)
+	if socks5_mode(&ui.prefs) != old_mode || ui.prefs.socks5_proxy != old_endpoint ||
+	   ui.prefs.socks5_auth != old_auth || ui.prefs.socks5_isolate != old_isolate {
+		ui.socks5_restart_needed = true
+		socks5_form_reset(ui)
+	}
 	apply_theme(ui.theme, ui.accent)
 	set_locale(ui.prefs.locale)
 	custom_emoji_scan()

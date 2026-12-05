@@ -43,6 +43,203 @@ relay_error_hash: u64
 @(private = "file")
 net_refresh_frames: int
 
+@(private)
+socks5_frozen: bool
+@(private = "file")
+socks5_startup_attempted: bool
+
+SOCKS5_MODES := [marmot.Network_Mode]string{.Off = "Off", .Preferred = "Preferred", .Required = "Required"}
+SOCKS5_MODE_IDS := [marmot.Network_Mode]string{.Off = "Socks5Off", .Preferred = "Socks5Preferred", .Required = "Socks5Required"}
+
+socks5_mode :: proc(prefs: ^Prefs) -> marmot.Network_Mode {
+	for name, mode in SOCKS5_MODES {
+		if prefs.socks5_mode == name {return mode}
+	}
+	// Legacy proxy settings never allowed fallback. Unknown modes also
+	// fail closed rather than interpreting a configured endpoint as Off.
+	return prefs.socks5_proxy != "" || prefs.socks5_auth || prefs.socks5_mode != "" ? .Required : .Off
+}
+
+socks5_account_blocked :: proc(ui: ^Ui_State) -> bool {
+	return ui.socks5_job != nil || ui.socks5_restart_needed
+}
+
+socks5_updater_allowed :: proc(ui: ^Ui_State) -> bool {
+	return ui.account_ref != "" && !socks5_account_blocked(ui) && socks5_mode(&ui.prefs) == .Off
+}
+
+@(private = "file")
+socks5_policy :: proc(mode: marmot.Network_Mode, endpoint: string, credentials: Socks5_Credentials, isolate: bool) -> marmot.Network_Policy {
+	return {
+		mode = mode,
+		proxy_endpoint = strings.clone_to_cstring(endpoint),
+		username = strings.clone_to_cstring(credentials.username),
+		password = strings.clone_to_cstring(credentials.password),
+		isolate_circuits = u8(isolate && mode != .Off),
+	}
+}
+
+@(private = "file")
+socks5_policy_scrub :: proc(policy: ^marmot.Network_Policy) {
+	for value in ([3]cstring{policy.proxy_endpoint, policy.username, policy.password}) {
+		mem.zero_slice(transmute([]u8)string(value))
+		delete(value)
+	}
+}
+
+@(private)
+Socks5_Test :: struct {
+	worker: ^thread.Thread,
+	policy: marmot.Network_Policy,
+	result: marmot.Network_Check,
+}
+
+@(private = "file")
+socks5_draft_id :: proc(ui: ^Ui_State) -> [4]u64 {
+	values := socks5_hashes(ui)
+	return {u64(ui.socks5_mode), values[0], values[1], u64(ui.socks5_auth) + 2 * u64(ui.socks5_isolate)}
+}
+
+@(private = "file")
+socks5_test_start :: proc(ui: ^Ui_State, locked: bool) {
+	socks5_attempted = true
+	if ui.socks5_test_job != nil || ui.socks5_job != nil || !socks5_form_valid(ui) || (locked && ui.prefs.socks5_auth) {return}
+	credentials: Socks5_Credentials
+	if ui.socks5_mode != .Off && ui.socks5_auth && !ui.socks5_isolate {
+		credentials = {username = string(ui.socks5_username[:]), password = string(ui.socks5_password[:])}
+	}
+	job := new(Socks5_Test)
+	job.policy = socks5_policy(ui.socks5_mode, string(ui.socks5_input[:]), credentials, ui.socks5_isolate)
+	job.worker = thread.create(proc(t: ^thread.Thread) {
+		context.allocator = reload_allocator()
+		defer free_all(context.temp_allocator)
+		job := (^Socks5_Test)(t.data)
+		if marmot.check_network_policy(&job.policy, &job.result) != .OK {
+			job.result = {.Invalid_Response, -1}
+		}
+		socks5_policy_scrub(&job.policy)
+		frame_wake()
+	})
+	job.worker.data = job
+	ui.socks5_test_job = job
+	ui.socks5_test_result = nil
+	ui.socks5_check_draft = socks5_draft_id(ui)
+	thread.start(job.worker)
+}
+
+socks5_test_drain :: proc(ui: ^Ui_State) {
+	job := ui.socks5_test_job
+	if job == nil || !thread.is_done(job.worker) {return}
+	thread.join(job.worker)
+	thread.destroy(job.worker)
+	if ui.socks5_check_draft == socks5_draft_id(ui) {ui.socks5_test_result = job.result}
+	ui.socks5_test_job = nil
+	free(job)
+}
+
+@(private = "file")
+socks5_check_label :: proc(result: marmot.Network_Check) -> string {
+	switch result.outcome {
+	case .Direct: return tr("The proxy is off; nothing was checked.")
+	case .Tor: return tr("Connected through Tor.")
+	case .Proxy_Not_Tor: return tr("The proxy works, but traffic doesn’t leave through Tor.")
+	case .Proxy_Unreachable: return tr("Nothing answered at this address. Check that Tor is running and accepts connections from this device.")
+	case .Authentication_Failed: return tr("The proxy rejected the username or password.")
+	case .Proxy_Could_Not_Connect: return tr("The proxy answered but couldn’t reach the internet.")
+	case .Timed_Out: return tr("The check timed out. Tor may still be starting; try again in a moment.")
+	case .Invalid_Response: return tr("The check couldn’t read the answer. Try again.")
+	}
+	return ""
+}
+
+socks5_route_tick :: proc(ui: ^Ui_State) {
+	if ui.socks5_restart_needed || !socks5_frozen {return}
+	now := rl.GetTime()
+	if ui.socks5_route_polled > now {return}
+	ui.socks5_route_polled = now + HEALTH_REFRESH_SECS
+	status: marmot.Network_Status
+	if marmot.network_status(&status) == .OK {
+		ui.socks5_route = status.route
+		if status.proxy_endpoint != nil {marmot.string_free(status.proxy_endpoint)}
+	}
+}
+
+socks5_route_label :: proc(ui: ^Ui_State) -> string {
+	if ui.socks5_route == nil {return tr("Network status unavailable")}
+	switch ui.socks5_route.? {
+	case .Direct: return tr("Network: Off")
+	case .Pending: return tr("Waiting for proxy")
+	case .Proxied: return tr("Connected through proxy")
+	case .Degraded: return tr("Proxy unavailable · direct fallback")
+	case .Blocked: return tr("Proxy unavailable · connections blocked")
+	}
+	return ""
+}
+
+// Both entry points use the same action checks; pointer and keyboard agree.
+socks5_control :: proc(ui: ^Ui_State, id: string, locked := false) -> bool {
+	if id == "SaveSocks5" {save_socks5(ui, locked); return true}
+	if id == "TestSocks5" {socks5_test_start(ui, locked); return true}
+	if id == "Socks5Box" || id == "Socks5UserBox" || id == "Socks5PasswordBox" {
+		if ui.socks5_job == nil && ui.socks5_mode != .Off {
+			if id == "Socks5Box" {
+				ui.focus = .Socks5
+			} else if !locked && ui.socks5_auth && !ui.socks5_isolate {
+				ui.focus = id == "Socks5UserBox" ? .Socks5User : .Socks5Password
+			}
+		}
+		return true
+	}
+	for mode_id, mode in SOCKS5_MODE_IDS {
+		if id != mode_id {continue}
+		if ui.socks5_job == nil {
+			ui.socks5_mode = mode
+			ui.focus = .Compose
+		}
+		return true
+	}
+	if id != "TgSocks5Isolate" && id != "TgSocks5Auth" {return false}
+	if ui.socks5_job != nil || ui.socks5_mode == .Off {return true}
+	if id == "TgSocks5Isolate" {
+		ui.socks5_isolate = !ui.socks5_isolate
+	} else if !locked && !ui.socks5_isolate {
+		ui.socks5_auth = !ui.socks5_auth
+	}
+	ui.focus = .Compose
+	return true
+}
+
+socks5_panel_input :: proc(ui: ^Ui_State, card: string, locked := false) {
+	if ui.focus not_in SOCKS5_FIELDS {
+		switch control_keys(settings_check_ids[:settings_check_count]) {
+		case .None:
+		case .Moved: onboard_reveal_field(card, kb_focus); return
+		case .Pressed: if socks5_control(ui, kb_focus, locked) {return}
+		}
+	}
+	for id in settings_check_ids[:settings_check_count] {
+		if id != "Socks5Box" && id != "Socks5UserBox" && id != "Socks5PasswordBox" &&
+		   clicked(id) && socks5_control(ui, id, locked) {return}
+	}
+	socks5_fields(ui, locked)
+	if ui.socks5_mode != .Off && ui.socks5_job == nil && ui.focus in SOCKS5_FIELDS {
+		edit_text(ui, active_buf(ui))
+		if rl.IsKeyPressed(.ENTER) {save_socks5(ui, locked)}
+	}
+}
+
+socks5_form_reset :: proc(ui: ^Ui_State) {
+	if ui.ed_target == &ui.socks5_input || ui.ed_target == &ui.socks5_username || ui.ed_target == &ui.socks5_password {editor_forget(ui)}
+	if ui.focus in SOCKS5_FIELDS {ui.focus = .Compose}
+	session_buffer_forget(&ui.socks5_input)
+	session_buffer_forget(&ui.socks5_username)
+	session_buffer_forget(&ui.socks5_password)
+	ui.socks5_initialized = false
+	ui.socks5_test_result = nil
+	ui.socks5_load_error = false
+	ui.socks5_save_error = false
+}
+
 @(private = "file")
 socks5_hashes :: proc(ui: ^Ui_State) -> [2]u64 {
 	// Credentials reject NUL, so a separator preserves the field boundary.
@@ -53,17 +250,19 @@ socks5_hashes :: proc(ui: ^Ui_State) -> [2]u64 {
 
 @(private = "file")
 socks5_changed :: proc(ui: ^Ui_State) -> bool {
-	if ui.socks5_enabled != (ui.prefs.socks5_proxy != "") {return true}
-	if !ui.socks5_enabled {return false}
+	if ui.socks5_mode != socks5_mode(&ui.prefs) {return true}
+	if ui.socks5_mode == .Off {return false}
 	return(
 		string(ui.socks5_input[:]) != ui.prefs.socks5_proxy ||
+		ui.socks5_isolate != ui.prefs.socks5_isolate ||
 		ui.socks5_auth != ui.prefs.socks5_auth ||
-		(ui.socks5_auth && socks5_hashes(ui)[1] != socks5_saved_auth) \
+		(ui.socks5_auth && (ui.socks5_load_error || socks5_hashes(ui)[1] != socks5_saved_auth)) \
 	)
 }
 
 @(private)
 settings_account_busy :: proc(ui: ^Ui_State) -> bool {
+	if socks5_account_blocked(ui) {return true}
 	for job in account_jobs {
 		if job.account == ui.account_ref {return true}
 	}
@@ -357,13 +556,15 @@ socks5_ipv4_valid :: proc(host: string) -> bool {
 }
 
 @(private)
-settings_socks5 :: proc(ui: ^Ui_State) {
+settings_socks5 :: proc(ui: ^Ui_State, locked := false) {
 	if !ui.socks5_initialized {
-		ui.socks5_enabled = ui.prefs.socks5_proxy != ""
+		ui.socks5_mode = socks5_mode(&ui.prefs)
+		ui.socks5_isolate = ui.prefs.socks5_isolate
 		ui.socks5_auth = ui.prefs.socks5_auth
 		append(&ui.socks5_input, ..transmute([]u8)ui.prefs.socks5_proxy)
-		if ui.socks5_auth {
-			credentials, ok := socks5_load_auth()
+		if len(ui.socks5_input) == 0 {append(&ui.socks5_input, "127.0.0.1:9050")}
+		if ui.socks5_auth && !locked {
+			credentials, ok := socks5_load_auth(ui.prefs.socks5_proxy)
 			ui.socks5_load_error = !ok
 			if ok {
 				append(&ui.socks5_username, ..transmute([]u8)credentials.username)
@@ -385,14 +586,23 @@ settings_socks5 :: proc(ui: ^Ui_State) {
 	dirty := socks5_changed(ui)
 	settings_group(tr("SOCKS5 proxy"))
 	if nendo.box(nendo.id("NetworkProxyGroup"))(settings_box()) {
-		settings_check(
-			"TgSocks5",
-			ui.socks5_enabled,
-			tr("Use a SOCKS5 proxy"),
-			tr("Save changes, then restart White Noise to apply them."),
-		)
-		if ui.socks5_enabled {
+		if nendo.box(nendo.id("Socks5ModeChoices"))({width = nendo.grow(), gap = 6}) {
+			for name, mode in SOCKS5_MODES {
+				id := SOCKS5_MODE_IDS[mode]
+				if ui.socks5_job == nil {settings_register(id)}
+				settings_button(id, tr(name), ui.socks5_mode == mode ? ACCENT : TEXT, ui.socks5_job == nil ? .Enabled : .Disabled)
+			}
+		}
+		mode_note: string
+		switch ui.socks5_mode {
+		case .Off: mode_note = tr("White Noise connects directly. Relays and media servers can see your IP address.")
+		case .Preferred: mode_note = tr("Try the proxy first. If it is unreachable, clearnet connections can go direct. Onion connections never go direct.")
+		case .Required: mode_note = tr("White Noise only connects through the proxy. If it stops answering, White Noise stays offline until it’s back.")
+		}
+		nendo.text(mode_note, {font = FONT_BODY, size = 11, color = TEXT_DIM})
+		if ui.socks5_mode != .Off {
 			settings_divider()
+			if ui.socks5_job == nil {settings_register("Socks5Box")}
 			settings_input(
 				ui,
 				"Socks5Box",
@@ -408,18 +618,27 @@ settings_socks5 :: proc(ui: ^Ui_State) {
 			)
 			settings_divider()
 			settings_check(
-				"TgSocks5Auth",
-				ui.socks5_auth,
-				tr("Use username and password"),
-				tr("Your proxy credentials are stored in your encrypted vault."),
+				"TgSocks5Isolate",
+				ui.socks5_isolate,
+				tr("Separate Circuit per Profile"),
+				tr("Use separate Tor circuits for profiles and different kinds of SDK traffic. This replaces fixed proxy credentials."),
 			)
-			if ui.socks5_auth {
+			if locked {
+				nendo.text(tr("Unlock the vault to set or change proxy credentials."), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+			} else if !ui.socks5_isolate {
+				settings_check("TgSocks5Auth", ui.socks5_auth, tr("Use username and password"), tr("Your proxy credentials are stored in your encrypted vault."))
+			}
+			if ui.socks5_auth && !ui.socks5_isolate && !locked {
 				credentials := settings_choices(nendo.id("Socks5Credentials"))
 				if single_pane() {
 					credentials.direction = .Column
 					credentials.clip = {}
 				}
 				if nendo.box(nendo.id("Socks5Credentials"))(credentials) {
+					if ui.socks5_job == nil {
+						settings_register("Socks5UserBox")
+						settings_register("Socks5PasswordBox")
+					}
 					gate_field(
 						ui,
 						"Socks5UserBox",
@@ -440,80 +659,91 @@ settings_socks5 :: proc(ui: ^Ui_State) {
 		}
 		settings_divider()
 		valid := socks5_form_valid(ui)
-		settings_button(
-			"SaveSocks5",
-			tr("Save"),
-			valid && dirty && ui.socks5_job == nil ? ACCENT : TEXT_DIM,
-			valid && dirty && ui.socks5_job == nil ? .Enabled : .Disabled,
-		)
+		can_save := socks5_can_save(ui, locked)
+		can_test := valid && ui.socks5_job == nil && ui.socks5_test_job == nil && (!locked || !ui.prefs.socks5_auth)
+		if nendo.box(nendo.id("Socks5Actions"))({width = nendo.grow(), gap = 6}) {
+			if can_save {settings_register("SaveSocks5")}
+			if can_test {settings_register("TestSocks5")}
+			settings_button("SaveSocks5", tr("Save"), ACCENT, can_save ? .Enabled : .Disabled)
+			settings_button("TestSocks5", tr("Test Connection"), {}, can_test ? .Enabled : .Disabled)
+		}
+		nendo.text(tr("Asks the Tor Project, through the proxy only, whether your connection arrives over Tor. Nothing else is contacted."), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+		if ui.socks5_test_job != nil {
+			nendo.text(tr("Testing connection…"), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+		} else if ui.socks5_test_result != nil && ui.socks5_check_draft == socks5_draft_id(ui) {
+			nendo.text(socks5_check_label(ui.socks5_test_result.?), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+			if latency := ui.socks5_test_result.?.latency_ms; latency >= 0 {
+				nendo.text(fmt.tprintf(tr("Proxy answered in %d ms"), latency), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+			}
+		}
 		if !tap_size() {
-			nendo.text(
-				ui.socks5_login_open ? tr("Press Enter to save; Escape returns to account options.") : tr("Press Enter to save; Escape returns to Network & relays."),
-				{font = FONT_BODY, size = 11, color = TEXT_DIM},
-			)
+			nendo.text(tr("Press Enter to save."), {font = FONT_BODY, size = 11, color = TEXT_DIM})
 		}
 		status := ""
 		if ui.socks5_job != nil {
-			status = tr("Saving your proxy settings and encrypted credentials.")
+			status = tr("Saving connection settings…")
 			busy_bar("Socks5SaveProgress")
 		} else if ui.socks5_save_error {
-			status = tr("Couldn't save proxy credentials. Please try again.")
-		} else if ui.socks5_load_error {
+			status = tr("Couldn’t save network settings. Try again.")
+		} else if ui.socks5_load_error && ui.socks5_mode != .Off && ui.socks5_auth && !ui.socks5_isolate {
 			status = tr("Couldn't load proxy credentials. Enter them again and save.")
-		} else if ui.socks5_enabled &&
-		   !socks5_proxy_valid(string(ui.socks5_input[:])) &&
+		} else if ui.socks5_mode != .Off && !socks5_proxy_valid(string(ui.socks5_input[:])) &&
 		   (socks5_edited[0] || socks5_attempted) {
 			status = tr(
 				"Enter a numeric IPv4 or bracketed IPv6 address with a port from 1 to 65535.",
 			)
 		} else if !valid && (socks5_edited[1] || socks5_attempted) {
-			status = tr("Enter a username and password, each up to 255 characters.")
+			status = tr("Enter a username and password, each up to 255 UTF-8 bytes.")
 		} else if dirty {
 			status = tr("You have unsaved changes.")
 		}
-		if ui.socks5_saved && !dirty {
-			if nendo.box(nendo.id("Socks5Saved"))(
-			{width = nendo.grow(), padding = nendo.pad(10), color = SELECTED},
-			) {
-				nendo.text(
-					tr("Saved. Restart White Noise to apply this connection setting."),
-					{font = FONT_BODY, size = 13, color = TEXT},
-				)
-			}
+		if ui.socks5_restart_needed {
+			nendo.text(tr("Saved. Restart White Noise to apply this connection setting."), {font = FONT_BODY, size = 13, color = TEXT})
+		} else if !locked {
+			nendo.text(socks5_route_label(ui), {font = FONT_BODY, size = 11, color = TEXT_DIM})
+		}
+		if locked && !dirty && ui.socks5_mode != .Off && !ui.socks5_restart_needed {
+			nendo.text(tr("Your saved proxy will be used when you continue."), {font = FONT_BODY, size = 11, color = TEXT_DIM})
 		}
 		if status != "" {
 			nendo.text(status, {font = FONT_BODY, size = 11, color = TEXT_DIM})
 		}
-		nendo.text(
-			tr(
-				"Relay names are resolved by your proxy. Media host checks still use your local DNS.",
-			),
-			{font = FONT_BODY, size = 11, color = TEXT_DIM},
-		)
-		external_note: string
-		when ODIN_OS == .Windows {
-			external_note = tr(
-				"External browsers, other apps, and Windows app updates do not use this setting.",
-			)
-		} else {
-			external_note = tr("External browsers and other apps do not use this setting.")
+		if !locked {
+			nendo.text(tr("External browsers and other apps do not use this setting."), {font = FONT_BODY, size = 11, color = TEXT_DIM})
 		}
-		nendo.text(external_note, {font = FONT_BODY, size = 11, color = TEXT_DIM})
 	}
 }
 
+socks5_can_save :: proc(ui: ^Ui_State, locked: bool) -> bool {
+	if ui.socks5_job != nil || !socks5_form_valid(ui) || !socks5_changed(ui) ||
+	   (locked && ui.prefs.socks5_auth) || auth_job != nil || len(account_jobs) != 0 ||
+	   ui.backup_job != nil || ui.picking_backup || ui.backup_mode != .None {return false}
+	for item in nip46_accounts {if item.attach != nil {return false}}
+	for _, profile in ui.devices.profiles {if device_busy(profile) != .None {return false}}
+	return true
+}
+
 @(private)
-save_socks5 :: proc(ui: ^Ui_State) {
+save_socks5 :: proc(ui: ^Ui_State, locked := false) {
 	socks5_attempted = true
-	if ui.socks5_job != nil || !socks5_form_valid(ui) || !socks5_changed(ui) {return}
+	if !socks5_can_save(ui, locked) {return}
 	job := new(Socks5_Work)
-	job.address = strings.clone(ui.socks5_enabled ? string(ui.socks5_input[:]) : "")
-	job.auth = ui.socks5_enabled && ui.socks5_auth
+	job.mode = ui.socks5_mode
+	job.address = strings.clone(ui.socks5_mode != .Off ? string(ui.socks5_input[:]) : "")
+	job.isolate = ui.socks5_mode != .Off && ui.socks5_isolate
+	job.auth = ui.socks5_mode != .Off && ui.socks5_auth && !job.isolate
+	credentials: Socks5_Credentials
+	if job.auth {credentials = {username = string(ui.socks5_username[:]), password = string(ui.socks5_password[:])}}
+	policy := socks5_policy(job.mode, job.address, credentials, job.isolate)
+	status := marmot.validate_network_policy(&policy)
+	socks5_policy_scrub(&policy)
+	if status != .OK {
+		delete(job.address); free(job)
+		ui.socks5_save_error = true
+		return
+	}
 	if job.auth {
-		credentials := Socks5_Credentials {
-			string(ui.socks5_username[:]),
-			string(ui.socks5_password[:]),
-		}
+		credentials.endpoint = job.address
 		data, err := json.marshal(credentials)
 		if err != nil {
 			delete(job.address); free(job)
@@ -526,13 +756,15 @@ save_socks5 :: proc(ui: ^Ui_State) {
 		context.allocator = reload_allocator()
 		defer free_all(context.temp_allocator)
 		job := (^Socks5_Work)(t.data)
-		job.err =
-			job.auth ? vault_set(SOCKS5_VAULT_KEY, string(job.credentials)) : vault_remove(SOCKS5_VAULT_KEY)
+		if !job.locked {
+			job.err = job.auth ? vault_set(SOCKS5_VAULT_KEY, string(job.credentials)) : vault_remove(SOCKS5_VAULT_KEY)
+		}
 		frame_wake()
 	})
+	job.locked = locked
 	job.worker.data = job
 	ui.socks5_job = job
-	ui.socks5_saved = false
+	ui.socks5_test_result = nil
 	ui.socks5_save_error = false
 	thread.start(job.worker)
 }
@@ -543,15 +775,18 @@ SOCKS5_VAULT_KEY :: "network:socks5"
 @(private)
 SOCKS5_FIELDS :: bit_set[Focus]{.Socks5, .Socks5User, .Socks5Password}
 
-@(private = "file")
+@(private)
 Socks5_Credentials :: struct {
-	username, password: string,
+	username, password, endpoint: string,
 }
 
 @(private)
 Socks5_Work :: struct {
 	worker:      ^thread.Thread,
 	address:     string,
+	mode:        marmot.Network_Mode,
+	isolate:     bool,
+	locked:      bool,
 	credentials: []u8,
 	auth:        bool,
 	err:         Vault_Err,
@@ -570,33 +805,43 @@ socks5_auth_valid :: proc(username, password: string) -> bool {
 
 @(private = "file")
 socks5_form_valid :: proc(ui: ^Ui_State) -> bool {
-	if !ui.socks5_enabled {return true}
+	if ui.socks5_mode == .Off {return true}
 	return(
 		socks5_proxy_valid(string(ui.socks5_input[:])) &&
-		(!ui.socks5_auth ||
+		(!ui.socks5_auth || ui.socks5_isolate ||
 				socks5_auth_valid(string(ui.socks5_username[:]), string(ui.socks5_password[:]))) \
 	)
 }
 
+socks5_credentials_valid :: proc(credentials: Socks5_Credentials, endpoint: string) -> bool {
+	return (credentials.endpoint == "" || credentials.endpoint == endpoint) &&
+	       socks5_auth_valid(credentials.username, credentials.password)
+}
+
 @(private = "file")
-socks5_load_auth :: proc() -> (credentials: Socks5_Credentials, ok: bool) {
+socks5_load_auth :: proc(endpoint: string) -> (credentials: Socks5_Credentials, ok: bool) {
 	data, found := vault_get(SOCKS5_VAULT_KEY, context.temp_allocator)
 	defer mem.zero_slice(transmute([]u8)data)
 	if !found {return}
 	if json.unmarshal(transmute([]u8)data, &credentials, allocator = context.temp_allocator) !=
 	   nil {return}
-	ok = socks5_auth_valid(credentials.username, credentials.password)
+	ok = socks5_credentials_valid(credentials, endpoint)
 	return
 }
 
-// Freeze credentials once per process, after unlock and before network workers.
+// Freeze the SDK and non-SDK helper routes together before any worker starts.
+// The latter deliberately do not take the SDK's Preferred direct fallback.
 @(private)
 socks5_configure :: proc(ui: ^Ui_State) -> bool {
+	socks5_startup_attempted = true
 	credentials: Socks5_Credentials
 	defer {for value in ([2]string{credentials.username, credentials.password}) {mem.zero_slice(transmute([]u8)value)}}
-	if ui.prefs.socks5_proxy != "" && ui.prefs.socks5_auth {
+	mode := socks5_mode(&ui.prefs)
+	endpoint := mode == .Off ? "" : ui.prefs.socks5_proxy
+	if mode != .Off && (!socks5_proxy_valid(endpoint) || (ui.prefs.socks5_auth && ui.prefs.socks5_isolate)) {return false}
+	if mode != .Off && ui.prefs.socks5_auth {
 		ok: bool
-		credentials, ok = socks5_load_auth()
+		credentials, ok = socks5_load_auth(endpoint)
 		if !ok {
 			ui.login_error = strings.clone(
 				tr("Couldn't load proxy credentials. Enter them again and save."),
@@ -604,19 +849,28 @@ socks5_configure :: proc(ui: ^Ui_State) -> bool {
 			return false
 		}
 	}
-	keys := [2]string{"WN_SOCKS5_USERNAME", "WN_SOCKS5_PASSWORD"}
-	values := [2]string{credentials.username, credentials.password}
+	policy := socks5_policy(mode, endpoint, credentials, ui.prefs.socks5_isolate)
+	defer socks5_policy_scrub(&policy)
+	if marmot.set_network_policy(&policy, nil) != .OK {return false}
+	keys := [3]string{"WN_SOCKS5_PROXY", "WN_SOCKS5_USERNAME", "WN_SOCKS5_PASSWORD"}
+	values := [3]cstring{policy.proxy_endpoint, policy.username, policy.password}
 	for key, i in keys {
-		if os.set_env(key, values[i]) != nil {return false}
+		if os.set_env(key, string(values[i])) != nil {return false}
 		when ODIN_OS == .Windows {
-			if set_c_env(
-				   strings.clone_to_cstring(key, context.temp_allocator),
-				   strings.clone_to_cstring(values[i], context.temp_allocator),
-			   ) !=
-			   0 {return false}
+			value: cstring = ""
+			if values[i] != nil {value = values[i]}
+			if set_c_env(strings.clone_to_cstring(key, context.temp_allocator), value) != 0 {return false}
 		}
 	}
 	return true
+}
+
+// Stop all helper borrowers before clearing credentials, also on dev reload.
+socks5_clear_helper_credentials :: proc() {
+	for key in ([2]string{"WN_SOCKS5_USERNAME", "WN_SOCKS5_PASSWORD"}) {
+		os.unset_env(key)
+		when ODIN_OS == .Windows {set_c_env(strings.clone_to_cstring(key, context.temp_allocator), "")}
+	}
 }
 
 @(private)
@@ -627,15 +881,35 @@ socks5_drain :: proc(ui: ^Ui_State) {
 	thread.destroy(job.worker)
 	ui.socks5_save_error = job.err != .None
 	if job.err == .None {
-		delete(ui.prefs.socks5_proxy)
-		ui.prefs.socks5_proxy, job.address = job.address, ""
-		ui.prefs.socks5_auth = job.auth
-		ui.socks5_saved = true
+		// Drain earlier settings snapshots before committing this policy.
+		if !job.locked {settings_stop(ui)}
+		old_mode, old_endpoint := ui.prefs.socks5_mode, ui.prefs.socks5_proxy
+		old_auth, old_isolate := ui.prefs.socks5_auth, ui.prefs.socks5_isolate
+		ui.prefs.socks5_proxy = job.address
+		ui.prefs.socks5_mode = strings.clone(SOCKS5_MODES[job.mode])
+		ui.prefs.socks5_auth, ui.prefs.socks5_isolate = job.auth, job.isolate
+		if save_settings(ui, preserve_session = job.locked) {
+			delete(old_mode); delete(old_endpoint)
+			job.address = ""
+		} else {
+			delete(ui.prefs.socks5_mode)
+			ui.prefs.socks5_mode, ui.prefs.socks5_proxy = old_mode, old_endpoint
+			ui.prefs.socks5_auth, ui.prefs.socks5_isolate = old_auth, old_isolate
+			ui.socks5_save_error = true
+		}
+	}
+	if !ui.socks5_save_error {
+		ui.socks5_auth = job.auth
+		if !job.auth {
+			editor_forget(ui)
+			session_buffer_forget(&ui.socks5_username)
+			session_buffer_forget(&ui.socks5_password)
+		}
+		ui.socks5_restart_needed = ui.socks5_restart_needed || socks5_startup_attempted
 		socks5_saved_auth = socks5_hashes(ui)[1]
 		socks5_attempted = false
 		socks5_edited = {}
 		ui.socks5_load_error = false
-		ui.settings_dirty = true
 	}
 	mem.zero_slice(job.credentials)
 	delete(job.credentials)
@@ -646,16 +920,24 @@ socks5_drain :: proc(ui: ^Ui_State) {
 
 @(private)
 socks5_stop :: proc(ui: ^Ui_State) {
-	if ui.socks5_job == nil {return}
-	thread.join(ui.socks5_job.worker)
-	socks5_drain(ui)
+	if ui.socks5_job != nil {
+		thread.join(ui.socks5_job.worker)
+		socks5_drain(ui)
+	}
+	if ui.socks5_test_job != nil {
+		thread.join(ui.socks5_test_job.worker)
+		socks5_test_drain(ui)
+	}
 }
 
 @(private)
-socks5_fields :: proc(ui: ^Ui_State) {
-	if ui.socks5_job != nil || !ui.socks5_enabled {return}
+socks5_fields :: proc(ui: ^Ui_State, locked := false) {
+	if ui.socks5_job != nil || ui.socks5_mode == .Off {return}
 	if field_mouse(ui, &ui.socks5_input, "Socks5Box", 14) {ui.focus = .Socks5}
-	if !ui.socks5_auth {return}
+	if !ui.socks5_auth || ui.socks5_isolate || locked {
+		if ui.focus == .Socks5 && tab_step() != 0 {ui.focus = .Compose}
+		return
+	}
 	if field_mouse(ui, &ui.socks5_username, "Socks5UserBox", 15) {ui.focus = .Socks5User}
 	if clicked("Socks5PasswordBox") {ui.focus = .Socks5Password}
 	if ui.focus in
@@ -924,10 +1206,7 @@ handle_network :: proc(ui: ^Ui_State, client: ^marmot.Client) {
 	if clicked("AddRelayBtn") &&
 	   strings.trim_space(string(ui.relay_input[:])) != "" &&
 	   !relay_add_valid(ui.relay_input[:], .Relay) {return}
-	if clicked("SaveSocks5") {
-		save_socks5(ui)
-		return
-	}
+	if socks5_account_blocked(ui) {return}
 	if clicked("NetRefresh") {
 		if net_refresh_frames == 0 {net_refresh_frames = 3}
 		return

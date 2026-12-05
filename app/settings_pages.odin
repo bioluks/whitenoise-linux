@@ -2146,16 +2146,8 @@ settings_flip :: proc(ui: ^Ui_State, client: ^marmot.Client, id: string) {
 		ui.shortcuts_open = true
 	case "LangChange":
 		ui.lang_open = true
-	case "TgSocks5":
-		if ui.socks5_job != nil {return}
-		ui.socks5_enabled = !ui.socks5_enabled
-		ui.socks5_saved = false
-		ui.focus = .Socks5
-	case "TgSocks5Auth":
-		if ui.socks5_job != nil {return}
-		ui.socks5_auth = !ui.socks5_auth
-		ui.socks5_saved = false
-		ui.focus = ui.socks5_auth ? .Socks5User : .Socks5
+	case "Socks5Off", "Socks5Preferred", "Socks5Required", "Socks5Box", "Socks5UserBox", "Socks5PasswordBox", "TgSocks5Isolate", "TgSocks5Auth", "SaveSocks5", "TestSocks5":
+		socks5_control(ui, id)
 	case "TgStt":
 		flip(ui, &ui.prefs.stt_enabled)
 		if !ui.prefs.stt_enabled {
@@ -2498,6 +2490,8 @@ handle_settings :: proc(ui: ^Ui_State, client: ^marmot.Client) {
 	}
 
 	for id in settings_check_ids[:settings_check_count] {
+		// The editor already handled field clicks, including the caret position.
+		if id == "Socks5Box" || id == "Socks5UserBox" || id == "Socks5PasswordBox" {continue}
 		if clicked(id) {
 			settings_flip(ui, client, id)
 			return

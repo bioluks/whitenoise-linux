@@ -720,6 +720,11 @@ status_bar :: proc(ui: ^Ui_State) {
 			net_color(state),
 		)
 		if nendo.box(nendo.id("StatusGapL"))({width = nendo.grow()}) {}
+		if ui.socks5_restart_needed {
+			status_pill("ProxyPill", tr("Network restart required"), HEADER_DIM, false)
+		} else if ui.socks5_route != nil && ui.socks5_route.? != .Direct {
+			status_pill("ProxyPill", socks5_route_label(ui), HEADER_DIM, false)
+		}
 
 		syncing := rl.GetTime() - sync_at < SYNCING_SECS
 		if !single_pane() {

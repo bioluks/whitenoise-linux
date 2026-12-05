@@ -305,6 +305,14 @@ vault_gate :: proc(ui: ^Ui_State) -> bool {
 	defer gate_close()
 	defer gate_join()
 	defer dev_begin_cleanup()
+	unlocked := false
+	defer {
+		// An in-flight proxy check follows a successful unlock into the main
+		// frame loop. Only exit/reload joins it here.
+		if !unlocked {socks5_stop(ui)}
+		socks5_form_reset(ui)
+		ui.socks5_welcome_open = false
+	}
 	shot := os.get_env("WN_SHOT", context.temp_allocator) != ""
 	previous_height: i32 = -1
 	previous_setup := ui.vault_setup
@@ -394,12 +402,15 @@ vault_gate :: proc(ui: ^Ui_State) -> bool {
 		}
 		if gate_job.worker != nil && gate_poll() {
 			ui.lock_requested = false
+			unlocked = true
 			return true
 		}
 		update_drag_scroll(ui, false)
 		// The first-run close action is the window close, made visible.
 		if clicked("GateQuit") {return false}
 		gate_input(ui)
+		socks5_drain(ui)
+		socks5_test_drain(ui)
 		// Same contract as the main loop: the password box is the only
 		// field here, and gate_input's edit_text sets the flag.
 		rl.SetTextInput(text_field_live)
@@ -421,6 +432,21 @@ vault_gate :: proc(ui: ^Ui_State) -> bool {
 gate_input :: proc(ui: ^Ui_State) {
 	if gate_job.worker != nil {return}
 	creating := !vault_exists()
+	if ui.socks5_welcome_open {
+		if clicked("GateNetworkBack") || rl.IsKeyPressed(.ESCAPE) {
+			ui.socks5_welcome_open = false
+			ui.focus = .Compose
+			kb_focus = ""
+			return
+		}
+		socks5_panel_input(ui, "GateCard", locked = true)
+		return
+	}
+	if creating && ui.vault_setup == .Welcome && gate_reset == .Closed && clicked("GateNetwork") {
+		ui.socks5_welcome_open = true
+		if scroll := nendo.scroll(nendo.id("GateCard")); scroll.found {scroll.position.y = 0}
+		return
+	}
 	if gate_reset == .Review && (clicked("GateResetCancel") || rl.IsKeyPressed(.ESCAPE)) {
 		gate_reset = .Closed
 		return
@@ -455,6 +481,7 @@ gate_input :: proc(ui: ^Ui_State) {
 		return
 	}
 	if gate_reset == .Closed && creating && ui.vault_setup == .Welcome {
+		if ui.socks5_job != nil {return}
 		for rl.GetCharPressed() != 0 {}
 		if clicked("GateIntroGo") || rl.IsKeyPressed(.ENTER) {
 			ui.vault_setup = .Password
@@ -623,6 +650,7 @@ gate_field :: proc(
 // The sign-in card's shape, one step earlier: password before identity.
 @(private = "file")
 gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
+	settings_check_count = 0
 	nendo.begin()
 	// A create in flight writes vault.db, so the file can't say which
 	// form this is until the job ends.
@@ -671,8 +699,8 @@ gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
 			},
 			) {
 				scrollbar(nendo.id("GateCard"))
-				if creating {onboard_steps(.Protect)}
-				if nendo.box(nendo.id("GateScope"))({width = nendo.grow()}) {
+				if creating && !ui.socks5_welcome_open {onboard_steps(.Protect)}
+				if !ui.socks5_welcome_open do if nendo.box(nendo.id("GateScope"))({width = nendo.grow()}) {
 					nendo.text(
 						gate_reset == .Help ? tr("About this password") : !creating ? tr("Unlock your vault") : ui.vault_setup == .Welcome ? tr("First, protect your saved keys.") : ui.vault_setup == .Password ? tr("Choose a vault password") : tr("Confirm your password"),
 						{
@@ -682,7 +710,7 @@ gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
 						},
 					)
 				}
-				if creating && gate_reset_done && ui.vault_setup == .Welcome {
+				if !ui.socks5_welcome_open && creating && gate_reset_done && ui.vault_setup == .Welcome {
 					if nendo.box(nendo.id("GateResetNotice"))({width = nendo.grow()}) {
 						nendo.text(
 							tr(
@@ -692,7 +720,10 @@ gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
 						)
 					}
 				}
-				if gate_reset == .Help {
+				if ui.socks5_welcome_open {
+					micro_button("GateNetworkBack", tr("Back"))
+					settings_socks5(ui, locked = true)
+				} else if gate_reset == .Help {
 					if nendo.box(nendo.id("GateHelpBody"))(
 					{width = nendo.grow(), direction = .Column, gap = 14},
 					) {
@@ -732,6 +763,7 @@ gate_layout :: proc(ui: ^Ui_State) -> []nendo.Render_Command {
 				} else if creating && ui.vault_setup == .Welcome {
 					login_big_button("GateIntroGo", tr("Continue"), true)
 					micro_button("GateAbout", tr("About this password"), TEXT_DIM)
+					micro_button("GateNetwork", tr("Network Settings"), TEXT_DIM)
 				} else {
 					confirming := creating && ui.vault_setup == .Confirm
 					nendo.text(

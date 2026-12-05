@@ -94,6 +94,7 @@ account_job_new :: proc(
 	account := "",
 	sign_out_intent: Sign_Out_Intent = .User,
 ) -> ^Account_Job {
+	if socks5_account_blocked(ui) {return nil}
 	owner := account == "" ? ui.account_ref : account
 	if client == nil || owner == "" {return nil}
 	revoked := account_revoked(ui, owner)

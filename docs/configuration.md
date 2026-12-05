@@ -34,30 +34,21 @@ The **Restore last selected chat on launch** toggle under **Startup** in **Setti
 
 ## Routing through a SOCKS5 proxy
 
-1. Open **Settings > Connection** and enable the SOCKS5 proxy.
-2. Enter a numeric address such as `127.0.0.1:9050` or `[::1]:9050`. The field starts empty unless you have saved a proxy.
-3. For authentication, enable Use username and password and fill both fields. Each accepts 1 to 255 UTF-8 bytes. Leave that switch off for an unauthenticated proxy.
-4. Choose Save, then restart White Noise. Restart guidance appears after saving succeeds.
+Open **Network Settings** from Welcome or sign-in, or open **Settings > Connection**. Choose a mode:
 
-To return to direct connections, disable the switch, save, and restart. Hostnames and proxy URLs are not supported.
+- **Off** connects directly.
+- **Preferred** uses the proxy first. If the proxy is unreachable, Marmot can connect directly to clearnet destinations. Onion destinations never fall back to direct connections.
+- **Required** never falls back. Existing proxy settings keep this behavior when you upgrade.
 
-- **The address lives in settings.json.** It is stored as `prefs.socks5_proxy`; an empty value disables it.
-- **Credentials live in the vault.** They are stored in the encrypted vault, not `settings.json`; `prefs.socks5_auth` stores only the authentication choice.
-- **You can set it before you have an account.** Choose "Connection settings (SOCKS5 proxy)" on the sign-in screen to configure the same setting without creating an account. Back and Escape return to the account options. A saved change applies after a restart.
+Enter a numeric address and port, such as `127.0.0.1:9050`, `192.168.1.20:9050`, or `[::1]:9050`. Hostnames and proxy URLs are not accepted. If Tor runs on another device, its SOCKS port must accept connections from this device.
 
-<picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="../assets/docs/configuration-proxy-narrow-dark.svg">
-  <source media="(max-width: 600px)" srcset="../assets/docs/configuration-proxy-narrow-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/configuration-proxy-dark.svg">
-  <img alt="What the SOCKS5 proxy carries. Through it: relay connections, with relay names resolved through the proxy, remote signers, media transfers, link previews and embedded pages, speech and translation model downloads, and telemetry exports when enabled; a failed request never falls back to a direct connection. Not through it: Marmot's HTTP host checks use local DNS; external browsers and other apps ignore it; AppImage and macOS update checks are off. So the proxy does not hide every DNS query." src="../assets/docs/configuration-proxy-light.svg" width="880">
-</picture>
+**Separate Circuit per Profile** uses random SOCKS5 credentials to isolate Marmot traffic on Tor. For proxies that require a fixed username and password, turn circuit isolation off and enter both credentials after unlocking the vault. Each accepts 1–255 UTF-8 bytes. Mode, address and options are saved in `settings.json`; credentials are saved only in the encrypted vault.
 
-The proxy carries relay and remote-signer connections, media transfers, link previews, embedded web pages, speech and translation model downloads, and enabled telemetry exports. Failed proxied requests do not fall back to direct connections. Relay names are resolved through the proxy.
+**Test Connection** checks the current form without applying it. With a proxy enabled, the check contacts the Tor Project through that proxy only. With the proxy off, it makes no connection.
 
-> [!WARNING]
-> This setting does not hide all DNS queries. Marmot's HTTP host checks still use local DNS so downloads and telemetry retain their validated address pins.
+On first-run Welcome, save an unauthenticated proxy and continue; the saved settings are used for the first account connection. After the app has started networking, save and restart before doing any more account setup. The status beside your relay status reports the current route, not the draft form.
 
-External browsers and other apps do not use this setting. AppImage and macOS update checks are disabled while a proxy is configured; see [Install](install.md#how-each-build-updates-itself).
+Marmot hands destination hostnames to the proxy rather than resolving them locally. Desktop helpers that use the proxy do not take the Preferred direct fallback or share Marmot's circuit isolation. External browsers and other apps do not use this setting. In-app update checks start only after sign-in and are disabled with an active proxy; see [Install](install.md#how-each-build-updates-itself).
 
 ## Telemetry endpoints, if you want your own
 

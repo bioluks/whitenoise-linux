@@ -142,6 +142,7 @@ device_busy :: proc(profile: ^Device_Profile) -> Device_Action {
 
 @(private)
 device_queue :: proc(ui: ^Ui_State, command: Device_Command) -> bool {
+	if socks5_account_blocked(ui) {return false}
 	profile := device_current(ui)
 	if profile == nil ||
 	   ui.devices.unavailable ||
@@ -564,7 +565,7 @@ devices_drain :: proc(ui: ^Ui_State, client: ^marmot.Client, live: ^Live) {
 			profile.job = nil
 		}
 	}
-	if devices.unavailable {return}
+	if devices.unavailable || socks5_account_blocked(ui) {return}
 	device_try_own_name(ui)
 	for _, profile in devices.profiles {
 		if profile.job != nil ||

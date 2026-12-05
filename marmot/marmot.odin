@@ -261,6 +261,50 @@ Client_Options :: struct {
 #assert(offset_of(Client_Options, disable_public_avatar_acquisition) == 40)
 #assert(size_of(Client_Options) == 48)
 
+Network_Mode :: enum u32 { Off, Preferred, Required }
+Network_Route :: enum u32 { Direct, Pending, Proxied, Degraded, Blocked }
+Network_Check_Outcome :: enum u32 {
+	Direct, Tor, Proxy_Not_Tor, Proxy_Unreachable, Authentication_Failed,
+	Proxy_Could_Not_Connect, Timed_Out, Invalid_Response,
+}
+
+// Strings are borrowed for the call; nil means empty.
+Network_Policy :: struct {
+	mode: Network_Mode,
+	proxy_endpoint, username, password: cstring,
+	isolate_circuits: u8,
+}
+
+Network_Status :: struct {
+	mode: Network_Mode,
+	proxy_endpoint: cstring, // owned; release with string_free
+	authenticated, isolate_circuits: u8,
+	route: Network_Route,
+	generation: u64,
+	host_configured: u8,
+}
+
+Network_Check :: struct {
+	outcome: Network_Check_Outcome,
+	latency_ms: i64, // -1 means no tunnel opened
+}
+
+#assert(size_of(Network_Policy) == 40)
+#assert(offset_of(Network_Policy, isolate_circuits) == 32)
+#assert(size_of(Network_Status) == 40)
+#assert(offset_of(Network_Status, route) == 20)
+#assert(offset_of(Network_Status, generation) == 24)
+#assert(size_of(Network_Check) == 16)
+#assert(offset_of(Network_Check, latency_ms) == 8)
+
+@(default_calling_convention = "c", link_prefix = "marmot_")
+foreign lib {
+	set_network_policy :: proc(policy: ^Network_Policy, generation: ^u64) -> Status ---
+	validate_network_policy :: proc(policy: ^Network_Policy) -> Status ---
+	network_status :: proc(status: ^Network_Status) -> Status ---
+	check_network_policy :: proc(policy: ^Network_Policy, result: ^Network_Check) -> Status ---
+}
+
 // Opaque subscription handle; free before the client that created it.
 Chat_List_Subscription :: struct {}
 Timeline_Subscription :: struct {}

@@ -376,8 +376,6 @@ edit_text :: proc(ui: ^Ui_State, buf: ^[dynamic]u8, multiline := false) -> (type
 	ed := &ui.ed
 	prev_sel := ed.selection
 	prev_len := len(buf)
-	prev_edit := ed.last_edit_time
-	prev_undo, prev_redo := len(ed.undo), len(ed.redo)
 
 	typed_len = -1
 	for ch := rl.GetCharPressed(); ch != 0; ch = rl.GetCharPressed() {
@@ -513,10 +511,6 @@ edit_text :: proc(ui: ^Ui_State, buf: ^[dynamic]u8, multiline := false) -> (type
 	// ed_view is the live buffer; buf only gets it back in ed_end.
 	if ed.selection != prev_sel || len(ui.ed_view.buf) != prev_len {
 		caret_wake()
-	}
-	if ui.focus in SOCKS5_FIELDS &&
-	   (ed.last_edit_time != prev_edit || len(ed.undo) != prev_undo || len(ed.redo) != prev_redo) {
-		ui.socks5_saved = false
 	}
 
 	// Select-to-copy, the Linux primary selection.

@@ -454,8 +454,12 @@ login_pane :: proc(ui: ^Ui_State) {
 			}
 			if !pairing {if nendo.box(nendo.id("LoginGapB"))({height = nendo.fixed(10)}) {}}
 			if !remote {nendo.text(tr("Checking your key with the relays. This takes a few seconds."), {font = FONT_BODY, size = 12, color = TEXT_LO})}
-		} else if g_client == nil || menu {
-			if g_client == nil {
+		} else if g_client == nil || menu || socks5_account_blocked(ui) {
+			if ui.socks5_job != nil {
+				login_caption(tr("Saving connection settings…"))
+			} else if ui.socks5_restart_needed {
+				login_caption(tr("Restart White Noise to use your saved connection settings before signing in."))
+			} else if g_client == nil {
 				login_caption(
 					tr(
 						"Sign-in is unavailable. Check your connection settings and restart White Noise.",
@@ -485,8 +489,8 @@ login_pane :: proc(ui: ^Ui_State) {
 					)
 				}
 				login_big_button("LoginExisting", tr("Use an existing account"), false)
-				if ui.add_account_open {login_button("LoginBack", tr("Back"))}
 			}
+			if ui.add_account_open {login_button("LoginBack", tr("Back"))}
 			// Under the buttons, not below the extras, so a failed sign-in
 			// from the menu shows without scrolling.
 			if menu && len(ui.login_error) > 0 {login_error_line(ui)}
@@ -505,8 +509,11 @@ login_pane :: proc(ui: ^Ui_State) {
 						"Backups include your settings, drafts, custom emoji, and themes. Your account keys and message history are not included.",
 					),
 				)
-				if ui.backup_job == nil {micro_button("LoginBackup", tr("Import a local settings backup"))}
-				micro_button("LoginProxy", tr("Connection settings (SOCKS5 proxy)"))
+				if ui.backup_job == nil && !socks5_account_blocked(ui) {micro_button("LoginBackup", tr("Import a local settings backup"))}
+				micro_button("LoginProxy", tr("Network Settings"))
+				if !socks5_account_blocked(ui) && ui.socks5_route != nil && ui.socks5_route.? != .Direct {
+					login_caption(socks5_route_label(ui))
+				}
 			}
 		} else if ui.login_method == .Existing {
 			nendo.text(tr("Use an existing account"), {font = FONT_TITLE, size = 18, color = TEXT})

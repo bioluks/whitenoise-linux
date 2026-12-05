@@ -3,8 +3,7 @@
 //
 // Setup.exe and the portable zip both install Update.exe beside the app.
 // A background worker asks GitHub releases for a newer build, downloads
-// it, and marks it ready. The user restarts from the status bar banner,
-// or the next launch applies it (vpkc_app_run's auto-apply).
+// it, and marks it ready. The user restarts from the status bar banner.
 //
 //   UI thread                 update worker               Update.exe
 //   ─────────                 ─────────────               ──────────
@@ -18,6 +17,7 @@
 package main
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -61,6 +61,33 @@ Updater :: struct {
 
 @(private = "file")
 updater: Updater
+
+@(private = "file")
+updater_started: bool
+@(private = "file")
+updater_allowed: bool // atomically shared with the Windows update worker
+
+// Updaters have their own transport and cannot use MDK's network policy.
+// Don't start them from Welcome, and stop admission as soon as a new
+// policy is saved so no check runs under a stale direct route.
+update_gate :: proc(ui: ^Ui_State, client_ready: bool) {
+	allowed := client_ready && socks5_updater_allowed(ui)
+	when ODIN_OS == .Windows {
+		if allowed == sync.atomic_load(&updater_allowed) {return}
+		sync.atomic_store(&updater_allowed, allowed)
+		if updater_started {
+			if updater.worker != nil {sync.sema_post(&updater.wake)}
+			return
+		}
+	}
+	if allowed == updater_started {return}
+	if allowed {
+		update_start(os.get_env("WN_TEST_UPDATE_FEED", context.temp_allocator))
+		updater_started = true
+	} else {
+		update_stop(exiting = false)
+	}
+}
 
 when ODIN_OS == .Windows {
 	foreign import velopack "system:velopack_libc_win_x64_msvc.dll.lib"
@@ -128,6 +155,11 @@ when ODIN_OS == .Windows {
 			sync.atomic_store(&updater.phase, .Failed)
 			return
 		}
+		if !sync.atomic_load(&updater_allowed) {
+			vpkc_free_update_info(info)
+			sync.atomic_store(&updater.phase, .Idle)
+			return
+		}
 		sync.atomic_store(&updater.phase, .Downloading)
 		if !vpkc_download_updates(updater.manager, info, nil, nil) {
 			log_velopack_error("download")
@@ -145,7 +177,7 @@ when ODIN_OS == .Windows {
 	update_worker :: proc(t: ^thread.Thread) {
 		context.allocator = reload_allocator()
 		for !sync.atomic_load(&updater.stop) {
-			if sync.atomic_load(&updater.phase) != .Ready {
+			if sync.atomic_load(&updater_allowed) && sync.atomic_load(&updater.phase) != .Ready {
 				update_pass()
 			}
 			_ = sync.sema_wait_with_timeout(&updater.wake, UPDATE_INTERVAL)
@@ -158,7 +190,8 @@ when ODIN_OS == .Windows {
 // other startup work (the vault, the instance lock, the window).
 update_hooks :: proc() {
 	when ODIN_OS == .Windows {
-		vpkc_app_set_auto_apply_on_startup(true)
+		// Run installer hooks, but don't auto-apply before reading the routing policy.
+		vpkc_app_set_auto_apply_on_startup(false)
 		vpkc_app_run(nil)
 	}
 }
@@ -196,11 +229,14 @@ update_start :: proc(test_feed: string) {
 	}
 }
 
-update_stop :: proc() {
+update_stop :: proc(exiting := true) {
+	if !updater_started {return}
+	updater_started = false
 	when ODIN_OS == .Windows {
 		if updater.worker == nil {
 			return
 		}
+		sync.atomic_store(&updater_allowed, false)
 		sync.atomic_store(&updater.stop, true)
 		sync.sema_post(&updater.wake)
 		thread.join(updater.worker)
@@ -210,7 +246,7 @@ update_stop :: proc() {
 		vpkc_free_source(updater.source)
 		updater = {}
 	} else when APPIMAGE_UPDATES {
-		when !#config(WN_RELOAD, false) {appimage_update_prepare_exit()}
+		when !#config(WN_RELOAD, false) {if exiting {appimage_update_prepare_exit()}}
 		appimage_update_stop()
 	} else when ODIN_OS == .Darwin {
 		macos_update_stop()
@@ -218,6 +254,7 @@ update_stop :: proc() {
 }
 
 update_phase :: proc() -> Update_Phase {
+	when ODIN_OS == .Windows {if !sync.atomic_load(&updater_allowed) {return .Off}}
 	when APPIMAGE_UPDATES {
 		return appimage_update_phase()
 	} else when ODIN_OS == .Darwin {
@@ -243,6 +280,7 @@ update_version :: proc() -> string {
 // shutdown so the vault and drafts are saved first.
 @(private = "file")
 update_apply :: proc() {
+	if !updater_started || update_phase() != .Ready {return}
 	when ODIN_OS == .Windows {
 		info := (^Vpk_Update_Info)(updater.info)
 		if !vpkc_wait_exit_then_apply_updates(
@@ -348,6 +386,13 @@ update_feedback :: proc(id: string, phase: Update_Phase) {
 
 // Updates under Help & about: current state and a manual check.
 update_settings_row :: proc() {
+	when ODIN_OS == .Windows || ODIN_OS == .Darwin || APPIMAGE_UPDATES {
+		if g_prefs != nil && socks5_mode(g_prefs) != .Off {
+			settings_group(tr("Updates"))
+			nendo.text(tr("In-app updates are unavailable while a proxy is configured."), {font = FONT_BODY, size = 13, color = TEXT_DIM})
+			return
+		}
+	}
 	phase := update_phase()
 	if phase == .Off {
 		return
@@ -397,6 +442,7 @@ update_settings_row :: proc() {
 @(private)
 // The shell calls this after accepting a mouse release.
 update_handle :: proc() -> bool {
+	if !updater_started || g_ui == nil || !socks5_updater_allowed(g_ui) {return false}
 	if nendo.pointer_over(nendo.id("UpdateRestart")) ||
 	   nendo.pointer_over(nendo.id("UpdateBarRestart")) {
 		update_apply()

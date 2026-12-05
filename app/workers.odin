@@ -2645,7 +2645,7 @@ start_auth :: proc(
 	method: Login_Method,
 	session: ^marmot.Nip46_Session = nil,
 ) {
-	if auth_job != nil || client == nil {
+	if auth_job != nil || client == nil || socks5_account_blocked(ui) {
 		return
 	}
 	delete(ui.login_error); ui.login_error = ""

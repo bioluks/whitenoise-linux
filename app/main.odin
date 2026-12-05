@@ -860,34 +860,8 @@ app_main :: proc() {
 	load_themes()
 	defer stop_system_theme()
 	load_settings(&ui, .Preferences)
-	// Freeze networking configuration before starting any workers. Settings
-	// edits take effect on restart, not halfway through an active request.
-	if err := os.set_env("WN_SOCKS5_PROXY", ui.prefs.socks5_proxy); err != nil {
-		fmt.eprintfln("Cannot configure SOCKS5 proxy: %v", err)
-		return
-	}
-	when ODIN_OS == .Windows {
-		if set_c_env(
-			   "WN_SOCKS5_PROXY",
-			   strings.clone_to_cstring(ui.prefs.socks5_proxy, context.temp_allocator),
-		   ) !=
-		   0 {
-			fmt.eprintln("Cannot configure SOCKS5 proxy for network helpers")
-			return
-		}
-	}
 	append(&ui.client_input, ..transmute([]u8)ui.prefs.event_client)
 	append(&ui.gm_input, ..transmute([]u8)ui.prefs.gm_text)
-	for key in ([2]string{"WN_SOCKS5_USERNAME", "WN_SOCKS5_PASSWORD"}) {
-		if os.set_env(key, "") != nil {return}
-		when ODIN_OS == .Windows {if set_c_env(strings.clone_to_cstring(key, context.temp_allocator), "") != 0 {return}}
-	}
-	defer {
-		for key in ([2]string{"WN_SOCKS5_USERNAME", "WN_SOCKS5_PASSWORD"}) {
-			os.unset_env(key)
-			when ODIN_OS == .Windows {set_c_env(strings.clone_to_cstring(key, context.temp_allocator), "")}
-		}
-	}
 	set_locale(ui.prefs.locale)
 	g_prefs = &ui.prefs
 	ui.stamp_day = local_day(now_unix()) // rows loaded below are stamped today
@@ -942,8 +916,8 @@ app_main :: proc() {
 	// included, so the vault opens before the runtime does; closing the
 	// window at the gate quits.
 	local_timing_end(.linux_startup_before_vault, startup_start)
-	update_start(os.get_env("WN_TEST_UPDATE_FEED", context.temp_allocator))
-	defer update_stop()
+	defer socks5_clear_helper_credentials()
+	defer {update_stop(exiting = !socks5_account_blocked(&ui))}
 	proxy_ready := true
 	for first_session := true;; first_session = false {
 		if !dev_resume() {break}
@@ -953,14 +927,18 @@ app_main :: proc() {
 			rl.CloseWindow()
 			return
 		}
-		if !dev_resume() {vault_lock(); break}
+		if !dev_resume() {socks5_stop(&ui); vault_lock(); break}
 		load_session_settings(&ui)
 		if first_session {
 			proxy_ready = socks5_configure(&ui)
+			socks5_frozen = proxy_ready
 			if !proxy_ready &&
 			   ui.login_error ==
 				   "" {ui.login_error = strings.clone(tr("Couldn't configure the proxy. Please try again."))}
 		}
+		// Relock is not a process restart. Do not restore accounts through
+		// the previous route, or start any helper under that route again.
+		if ui.socks5_restart_needed {proxy_ready = false}
 		if proxy_ready {
 			start_pic_worker()
 			start_gimg_worker()
@@ -1363,6 +1341,8 @@ app_main :: proc() {
 			flush_queued(&ui, client)
 			mi_tick(&ui, client) // periodic mentions-inbox badge refresh
 			health_tick(&ui, client) // relay-pool counters, Network page only
+			socks5_route_tick(&ui)
+			update_gate(&ui, client != nil)
 			retention_tick(&ui, client) // prune disappeared messages
 			tray_tick(&ui) // unread total in the tray tooltip
 
@@ -1645,6 +1625,8 @@ app_main :: proc() {
 			post_start := time.tick_now()
 			remember_workspace(&ui)
 			socks5_drain(&ui)
+			update_gate(&ui, client != nil)
+			socks5_test_drain(&ui)
 			if ui.settings_dirty {save_settings(&ui, background = true)}
 			settings_drain(&ui)
 			// Profile pictures fetched by the curl worker decode here (the
@@ -1904,10 +1886,11 @@ app_main :: proc() {
 			   handle_devices_banner(&ui, client) {
 				background_captured = true
 			} else if ui.account_ref == "" &&
+			   !socks5_account_blocked(&ui) &&
 			   clicked("LoginChooseAccount") &&
 			   len(ui.accounts) != 0 {
 				ui.accounts_open = true
-			} else if ui.account_ref == "" && clicked("LoginUnlinkedProfiles") {
+			} else if ui.account_ref == "" && !socks5_account_blocked(&ui) && clicked("LoginUnlinkedProfiles") {
 				devices_open_unlinked(&ui)
 			} else if ui.folder_open && ui.folder_inline && !modal_open(&ui) {
 				if !child_captured {
@@ -2316,6 +2299,7 @@ app_main :: proc() {
 		// Shutdown order matters: closing the runtime makes the blocking
 		// subscription read return CLOSED (worker exits), then the sub is
 		// freed before the client that created it.
+		if ui.lock_requested {update_gate(&ui, false)}
 		session_stop(&ui, client, &live)
 		preview_close()
 		web_close()
@@ -2349,9 +2333,10 @@ app_main :: proc() {
 		session_media_clear()
 		vault_lock()
 		if !ui.lock_requested {break}
-		prefs, theme, accent := ui.prefs, ui.theme, ui.accent
+		prefs, theme, accent, restart_needed := ui.prefs, ui.theme, ui.accent, ui.socks5_restart_needed
 		ui = {}
 		ui.prefs, ui.theme, ui.accent = prefs, theme, accent
+		ui.socks5_restart_needed = restart_needed
 		ui.lock_requested = true
 		ui.selected = -1
 		ui.selected_contact = -1

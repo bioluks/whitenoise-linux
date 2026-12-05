@@ -89,6 +89,13 @@ _Static_assert(offsetof(MarmotClientOptions, store) == 16, "host secret store");
 _Static_assert(offsetof(MarmotClientOptions, disable_public_avatar_acquisition) == 40,
                "avatar acquisition flag");
 _Static_assert(sizeof(MarmotClientOptions) == 48, "client options stride");
+_Static_assert(sizeof(MarmotNetworkPolicy) == 40, "network policy stride");
+_Static_assert(offsetof(MarmotNetworkPolicy, isolate_circuits) == 32, "isolation flag");
+_Static_assert(sizeof(MarmotNetworkStatus) == 40, "network status stride");
+_Static_assert(offsetof(MarmotNetworkStatus, route) == 20, "route discriminant");
+_Static_assert(offsetof(MarmotNetworkStatus, generation) == 24, "route generation");
+_Static_assert(sizeof(MarmotNetworkCheck) == 16, "network check stride");
+_Static_assert(offsetof(MarmotNetworkCheck, latency_ms) == 8, "check latency");
 _Static_assert(sizeof(MarmotGroupSystemEvent) == 104, "system event stride");
 _Static_assert(sizeof(MarmotAppMessageRecord) == 184, "raw message stride");
 _Static_assert(offsetof(MarmotAppMessageRecord, has_moderation_grant) == 176, "source authority");
